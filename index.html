@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>锦鲤池 — 用手触摸小鱼</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'Microsoft YaHei', sans-serif; }
+
+  canvas { display: block; position: absolute; top: 0; left: 0; }
+
+  #loading {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    color: #fff; font-size: 20px; text-align: center; z-index: 10;
+    pointer-events: none; transition: opacity 0.8s;
+  }
+  #loading.hidden { opacity: 0; }
+  #loading .spinner {
+    width: 40px; height: 40px; border: 3px solid rgba(255,255,255,0.3);
+    border-top-color: #fff; border-radius: 50%; margin: 0 auto 16px;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #hint {
+    position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%);
+    color: rgba(255,255,255,0.8); font-size: 16px; text-align: center;
+    z-index: 10; pointer-events: none; transition: opacity 0.6s;
+    text-shadow: 0 0 10px rgba(0,0,0,0.5);
+  }
+  #hint.fading { opacity: 0; }
+
+  #cam-pip {
+    position: absolute; bottom: 16px; right: 16px;
+    width: 200px; height: 150px; border-radius: 12px;
+    border: 2px solid rgba(255,255,255,0.3);
+    box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+    z-index: 5; display: none; object-fit: cover;
+    transform: scaleX(-1); /* mirror */
+  }
+</style>
+</head>
+<body>
+
+<video id="input-video" style="display:none;" playsinline muted></video>
+<canvas id="pond-canvas"></canvas>
+<div id="loading"><div class="spinner"></div>正在初始化摄像头...</div>
+<div id="hint">用手指去摸小鱼吧 🐟</div>
+<video id="cam-pip" autoplay playsinline muted></video>
+
+<!-- MediaPipe tasks-vision loads via dynamic import, no script tags needed -->
+
+<script>
+// ============================================================
+//  KoiFish — 单条锦鲤的绘制、行为
+// ============================================================
+class KoiFish {
+  constructor(type, x, y) {
+    this.type = type; // 'kohaku'|'sanke'|'showa'|'ogon'|'asagi'
+    this.x = x;
+    this.y = y;
+    this.vx = (Math.random() - 0.5) * 0.6;
+    this.vy = (Math.random() - 0.5) * 0.6;
+    this.angle = Math.atan2(this.vy, this.vx);
+    this.size = 28 + Math.random() * 18; // base size in px
+    this.speed = 0.4 + Math.random() * 0.6;
+    this.maxSpeed = 2.5 + Math.random() * 1.5;
+
+    this.targetX = x;
+    this.targetY = y;
+    this.pickNewTarget();
+
+    this.mode = 'idle';     // 'idle' | 'flee'
+    this.fleeTimer = 0;
+    this.wavePhase = Math.random() * Math.PI * 2;
+    this.waveAmplitude = 0;
+    this.targetWaveAmplitude = 0;
+
+    // Pectoral fin animation
+    this.finPhase = Math.random() * Math.PI * 2;
+
+    // Color params set by type
+    this.setupColors();
+  }
+
+  setupColors() {
+    const c = {};
+    switch (this.type) {
+      case 'kohaku': // 红白
+        c.body = '#f7f3ec';
+        c.body2 = '#ede4d4';
+        c.patches = ['#e04030', '#d43528', '#e85440', '#c92d20'];
+        c.patchType = 'large-top';
+        c.finColor = 'rgba(240,200,180,0.55)';
+        c.tailColor = 'rgba(240,180,160,0.6)';
+        break;
+      case 'sanke': // 大正三色
+        c.body = '#f5efe6';
+        c.body2 = '#e8ddd0';
+        c.patches = ['#d43528', '#c0392b', '#e04535'];
+        c.patchType = 'red-with-black-spots';
+        c.blackSpots = true;
+        c.finColor = 'rgba(235,195,175,0.55)';
+        c.tailColor = 'rgba(235,175,155,0.6)';
+        break;
+      case 'showa': // 昭和
+        c.body = '#1c1c1c';
+        c.body2 = '#2a2a2a';
+        c.patches = ['#e83828', '#f5f0e8', '#d42a1e'];
+        c.patchType = 'bands';
+        c.finColor = 'rgba(50,50,50,0.6)';
+        c.tailColor = 'rgba(40,40,40,0.65)';
+        break;
+      case 'ogon': // 黄金
+        c.body = '#e8a840';
+        c.body2 = '#f0c860';
+        c.patches = [];
+        c.patchType = 'none';
+        c.metallic = true;
+        c.finColor = 'rgba(240,200,140,0.5)';
+        c.tailColor = 'rgba(240,210,150,0.55)';
+        break;
+      case 'asagi': // 浅黄
+        c.body = '#8ea8b8';
+        c.body2 = '#7a96a8';
+        c.patches = ['#e87040', '#e87850', '#d0653a'];
+        c.patchType = 'belly';
+        c.finColor = 'rgba(200,180,170,0.5)';
+        c.tailColor = 'rgba(200,170,160,0.55)';
+        break;
+    }
+    this.colors = c;
+  }
+
+  pickNewTarget() {
+    const margin = 120;
+    this.targetX = margin + Math.random() * (canvas.width - margin * 2);
+    this.targetY = margin + Math.random() * (canvas.height - margin * 2);
+  }
+
+  update(handPos) {
+    // ---- flee detection ----
+    if (handPos) {
+      const dx = this.x - handPos.x;
+      const dy = this.y - handPos.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const fleeRadius = this.size * 4.5;
+      if (dist < fleeRadius && dist > 0.01) {
+        this.mode = 'flee';
+        this.fleeTimer = 55 + Math.random() * 30;
+      }
+    }
+
+    // ---- behavior ----
+    if (this.mode === 'flee') {
+      this.fleeTimer--;
+      if (this.fleeTimer <= 0 || !handPos) {
+        this.mode = 'idle';
+      } else {
+        // Flee away from hand
+        const dx = this.x - handPos.x;
+        const dy = this.y - handPos.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist > 0.01) {
+          const fleeSpeed = this.maxSpeed * (1 + (1 - Math.min(dist / 300, 1)) * 2.5);
+          const nx = dx / dist;
+          const ny = dy / dist;
+          this.vx += nx * 0.25;
+          this.vy += ny * 0.25;
+          const spd = Math.sqrt(this.vx * this.vx + this.vy * this.vy);
+          if (spd > fleeSpeed) {
+            const s = fleeSpeed / spd;
+            this.vx *= s;
+            this.vy *= s;
+          }
+        }
+      }
+    } else {
+      // Idle: wander toward target
+      const tdx = this.targetX - this.x;
+      const tdy = this.targetY - this.y;
+      const tdist = Math.sqrt(tdx * tdx + tdy * tdy);
+      if (tdist < 25) {
+        this.pickNewTarget();
+      } else if (tdist > 0.1) {
+        this.vx += (tdx / tdist) * 0.02;
+        this.vy += (tdy / tdist) * 0.02;
+      }
+      // Limit idle speed
+      const spd = Math.sqrt(this.vx * this.vx + this.vy * this.vy);
+      if (spd > this.maxSpeed * 0.7) {
+        const s = this.maxSpeed * 0.7 / spd;
+        this.vx *= s;
+        this.vy *= s;
+      }
+    }
+
+    // ---- drag ----
+    const drag = this.mode === 'flee' ? 0.985 : 0.975;
+    this.vx *= drag;
+    this.vy *= drag;
+
+    // ---- minimum speed ----
+    const minSpd = 0.2;
+    const spd = Math.sqrt(this.vx * this.vx + this.vy * this.vy);
+    if (spd < minSpd && this.mode === 'idle') {
+      if (spd > 0.001) {
+        const s = minSpd / spd;
+        this.vx *= s;
+        this.vy *= s;
+      } else {
+        const a = Math.random() * Math.PI * 2;
+        this.vx = Math.cos(a) * minSpd;
+        this.vy = Math.sin(a) * minSpd;
+      }
+    }
+
+    // ---- integrate ----
+    this.x += this.vx;
+    this.y += this.vy;
+
+    // ---- heading ----
+    const hSpd = Math.sqrt(this.vx * this.vx + this.vy * this.vy);
+    if (hSpd > 0.05) {
+      const targetAngle = Math.atan2(this.vy, this.vx);
+      let diff = targetAngle - this.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.angle += diff * 0.12;
+    }
+
+    // ---- boundary avoidance ----
+    const bm = 60;
+    const turnForce = 0.15;
+    if (this.x < bm) this.vx += turnForce;
+    if (this.x > canvas.width - bm) this.vx -= turnForce;
+    if (this.y < bm) this.vy += turnForce;
+    if (this.y > canvas.height - bm) this.vy -= turnForce;
+
+    // ---- wave animation ----
+    this.wavePhase += hSpd * 0.22;
+    const currentSpd = Math.sqrt(this.vx * this.vx + this.vy * this.vy);
+    this.targetWaveAmplitude = Math.min(currentSpd * 3.5, 14);
+    this.waveAmplitude += (this.targetWaveAmplitude - this.waveAmplitude) * 0.2;
+
+    // ---- fin animation ----
+    this.finPhase += 0.18;
+  }
+
+  // ---- drawing helpers ----
+  waveOffset(xRel) {
+    return Math.sin(this.wavePhase - xRel * 1.2) * this.waveAmplitude * xRel * xRel;
+  }
+
+  bodyPath(ctx) {
+    const hl = this.size * 1.35;
+    const hw = this.size * 0.72;
+    const wo = this.waveOffset(1);
+    ctx.beginPath();
+    ctx.moveTo(hl, 0);
+    ctx.bezierCurveTo(hl * 0.6, -hw * 0.55, -hl * 0.15, -hw * 0.75, -hl * 0.78, -this.size * 0.15 + wo);
+    ctx.lineTo(-hl * 0.88, wo);
+    ctx.lineTo(-hl * 0.78, this.size * 0.15 + wo);
+    ctx.bezierCurveTo(-hl * 0.15, hw * 0.75, hl * 0.6, hw * 0.55, hl, 0);
+    ctx.closePath();
+  }
+
+  draw(ctx) {
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+
+    this.drawBody(ctx);
+    this.drawPatterns(ctx);
+    this.drawDorsalFin(ctx);
+    this.drawTailFin(ctx);
+    this.drawPectoralFins(ctx);
+    this.drawHead(ctx);
+
+    ctx.restore();
+  }
+
+  drawBody(ctx) {
+    const hl = this.size * 1.35; // half-length nose to tail base
+    const hw = this.size * 0.72; // half-width at widest
+    const segs = 14;
+
+    // Body base shape (overlapping ellipses)
+    for (let i = 0; i < segs; i++) {
+      const t = i / (segs - 1);
+      const x = hl * 0.85 - t * hl * 1.7;
+      const rx = this.size * 0.38 * (1 - t * 0.82);
+      const ry = hw * (1 - t * 0.88);
+      const offY = this.waveOffset(t);
+
+      // Gradient for 3D feel
+      const grad = ctx.createRadialGradient(x, offY - ry * 0.3, rx * 0.2, x, offY, rx);
+      grad.addColorStop(0, this.colors.body);
+      grad.addColorStop(1, this.colors.body2);
+
+      ctx.beginPath();
+      ctx.ellipse(x, offY, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+
+    // Body outline for definition
+    this.bodyPath(ctx);
+    ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  drawPatterns(ctx) {
+    if (this.colors.patchType === 'none') {
+      if (this.colors.metallic) {
+        // Metallic sheen for Ogon
+        this.drawMetallicSheen(ctx);
+      }
+      return;
+    }
+
+    const hl = this.size * 1.35;
+    const hw = this.size * 0.72;
+
+    // Save context & clip to body
+    ctx.save();
+    this.bodyPath(ctx);
+    ctx.clip();
+
+    switch (this.colors.patchType) {
+      case 'large-top':
+        // Red patches on top half of body
+        for (let i = 0; i < 3; i++) {
+          const px = hl * (0.5 - i * 0.25);
+          const py = -hw * (0.25 + Math.random() * 0.3);
+          const prx = this.size * (0.35 + Math.random() * 0.3);
+          const pry = this.size * (0.25 + Math.random() * 0.25);
+          ctx.beginPath();
+          ctx.ellipse(px, py, prx, pry, (Math.random() - 0.5) * 0.4, 0, Math.PI * 2);
+          ctx.fillStyle = this.colors.patches[i % this.colors.patches.length];
+          ctx.fill();
+        }
+        break;
+      case 'red-with-black-spots':
+        // Red patches
+        for (let i = 0; i < 3; i++) {
+          const px = hl * (0.6 - i * 0.28);
+          const py = -hw * 0.1 + (Math.random() - 0.5) * hw * 0.6;
+          ctx.beginPath();
+          ctx.ellipse(px, py, this.size * 0.4, this.size * 0.3, 0, 0, Math.PI * 2);
+          ctx.fillStyle = this.colors.patches[i % this.colors.patches.length];
+          ctx.fill();
+        }
+        // Black spots
+        for (let i = 0; i < 5; i++) {
+          const px = hl * (0.7 - Math.random() * 1.4);
+          const py = -hw * 0.3 + Math.random() * hw * 0.6;
+          ctx.beginPath();
+          ctx.ellipse(px, py, this.size * 0.12, this.size * 0.1, Math.random() * Math.PI, 0, Math.PI * 2);
+          ctx.fillStyle = '#1a1a1a';
+          ctx.fill();
+        }
+        break;
+      case 'bands':
+        // Bands of color wrapping around body
+        const bandColors = ['#e83828', '#f5f0e8', '#d42a1e'];
+        for (let i = 0; i < 3; i++) {
+          const px = hl * (0.7 - i * 0.35);
+          ctx.beginPath();
+          ctx.ellipse(px, 0, this.size * 0.3, hw * 1.05, 0, 0, Math.PI * 2);
+          ctx.fillStyle = bandColors[i];
+          ctx.fill();
+        }
+        break;
+      case 'belly':
+        // Red-orange on belly (bottom half)
+        ctx.beginPath();
+        ctx.ellipse(-hl * 0.1, hw * 0.35, hl * 0.7, hw * 0.7, 0, 0, Math.PI * 2);
+        ctx.fillStyle = '#e87040';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(-hl * 0.2, hw * 0.2, this.size * 0.5, this.size * 0.35, 0, 0, Math.PI * 2);
+        ctx.fillStyle = '#e87850';
+        ctx.fill();
+        break;
+    }
+
+    ctx.restore();
+  }
+
+  drawMetallicSheen(ctx) {
+    const hl = this.size * 1.35;
+    const hw = this.size * 0.72;
+    ctx.save();
+    this.bodyPath(ctx);
+    ctx.clip();
+
+    // Shine highlight
+    const grad = ctx.createLinearGradient(0, -hw, 0, hw * 0.3);
+    grad.addColorStop(0, 'rgba(255,255,240,0.35)');
+    grad.addColorStop(0.5, 'rgba(255,255,200,0.05)');
+    grad.addColorStop(1, 'rgba(180,120,40,0.2)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(-hl, -hw, hl * 2, hw * 2);
+
+    ctx.restore();
+  }
+
+  drawDorsalFin(ctx) {
+    // Dorsal fin runs along the top of the back
+    const hl = this.size * 1.35;
+    const hw = this.size * 0.72;
+    const finLen = hl * 0.9;
+    const startX = hl * 0.1;
+    const wo = this.waveOffset(1);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(startX, -hw * 0.45);
+    for (let i = 0; i <= 8; i++) {
+      const t = i / 8;
+      const x = startX - t * finLen;
+      const baseY = this.waveOffset(Math.min(t * 1.2, 1)) - hw * (0.3 + t * 0.25);
+      const tipY = baseY - this.size * 0.15 * (1 - t * 0.7) + Math.sin(this.finPhase * 2 + t * 3) * 1.5;
+      if (i === 0) ctx.moveTo(x, baseY);
+      ctx.lineTo(x, tipY);
+      if (i === 8) ctx.lineTo(x, baseY);
+    }
+    // Draw the fin from tail to head along base
+    for (let i = 8; i >= 0; i--) {
+      const t = i / 8;
+      const x = startX - t * finLen;
+      const baseY = this.waveOffset(Math.min(t * 1.2, 1)) - hw * (0.3 + t * 0.25);
+      ctx.lineTo(x, baseY);
+    }
+    ctx.closePath();
+    ctx.fillStyle = this.colors.finColor;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  drawTailFin(ctx) {
+    const hl = this.size * 1.35;
+    const wo = this.waveOffset(1);
+    const tailX = -hl * 0.85;
+    const tailY = wo;
+
+    // Large fan-shaped tail fin
+    ctx.save();
+    ctx.translate(tailX, tailY);
+
+    // Sway animation
+    const sway = Math.sin(this.wavePhase) * 0.35;
+
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(
+      -this.size * 0.7, (-this.size * 0.8) + sway * this.size * 0.4,
+      -this.size * 1.15, (-this.size * 1.0) + sway * this.size * 0.6
+    );
+    ctx.quadraticCurveTo(
+      -this.size * 0.6, sway * this.size * 0.3,
+      -this.size * 0.5, 0 + sway * this.size * 0.2
+    );
+    ctx.quadraticCurveTo(
+      -this.size * 0.6, -sway * this.size * 0.3,
+      -this.size * 1.15, (this.size * 1.0) + sway * this.size * 0.6
+    );
+    ctx.quadraticCurveTo(
+      -this.size * 0.7, (this.size * 0.8) + sway * this.size * 0.4,
+      0, 0
+    );
+    ctx.closePath();
+
+    const tailGrad = ctx.createLinearGradient(0, 0, -this.size * 0.8, 0);
+    tailGrad.addColorStop(0, this.colors.tailColor);
+    tailGrad.addColorStop(1, 'rgba(255,255,255,0.12)');
+    ctx.fillStyle = tailGrad;
+    ctx.fill();
+
+    // Fin rays
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = 0.5;
+    for (let i = 1; i < 5; i++) {
+      const t = i / 5;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      const tx = -this.size * (0.6 + t * 0.5);
+      const ty = (-this.size * 0.7 + t * this.size * 1.4) * (1 - Math.abs(sway));
+      ctx.quadraticCurveTo(-this.size * 0.4, ty * 0.5, tx, ty);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  drawPectoralFins(ctx) {
+    const hl = this.size * 1.35;
+    const hw = this.size * 0.72;
+    const finX = hl * 0.3;
+    const finSize = this.size * 0.4;
+
+    // Gentle rowing motion
+    const flap = Math.sin(this.finPhase) * 0.4;
+
+    // Top fin
+    ctx.save();
+    ctx.translate(finX, -hw * 0.4);
+    ctx.rotate(-0.3 + flap * 0.5);
+    ctx.beginPath();
+    ctx.ellipse(-finSize * 0.2, -finSize * 0.3, finSize * 0.3, finSize * 0.55, 0.2, 0, Math.PI * 2);
+    ctx.fillStyle = this.colors.finColor;
+    ctx.fill();
+    ctx.restore();
+
+    // Bottom fin
+    ctx.save();
+    ctx.translate(finX, hw * 0.4);
+    ctx.rotate(0.3 - flap * 0.5);
+    ctx.beginPath();
+    ctx.ellipse(-finSize * 0.2, finSize * 0.3, finSize * 0.3, finSize * 0.55, -0.2, 0, Math.PI * 2);
+    ctx.fillStyle = this.colors.finColor;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  drawHead(ctx) {
+    const hl = this.size * 1.35;
+    const hw = this.size * 0.72;
+
+    // Eyes — two small circles near the nose
+    const eyeX = hl * 0.65;
+    const eyeR = this.size * 0.09;
+    const eyeYOff = hw * 0.2;
+
+    for (let side = -1; side <= 1; side += 2) {
+      // White of eye
+      ctx.beginPath();
+      ctx.arc(eyeX, side * eyeYOff, eyeR, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+      // Pupil
+      ctx.beginPath();
+      ctx.arc(eyeX + eyeR * 0.15, side * eyeYOff, eyeR * 0.55, 0, Math.PI * 2);
+      ctx.fillStyle = '#111';
+      ctx.fill();
+      // Highlight
+      ctx.beginPath();
+      ctx.arc(eyeX - eyeR * 0.1, side * eyeYOff - eyeR * 0.2, eyeR * 0.25, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+    }
+
+    // Barbels (whiskers) near mouth
+    const mouthX = hl * 0.85;
+    ctx.strokeStyle = 'rgba(200,180,160,0.5)';
+    ctx.lineWidth = 0.8;
+    for (let side = -1; side <= 1; side += 2) {
+      ctx.beginPath();
+      ctx.moveTo(mouthX, side * hw * 0.08);
+      ctx.quadraticCurveTo(
+        mouthX + this.size * 0.25, side * hw * 0.25,
+        mouthX + this.size * 0.15, side * hw * 0.4
+      );
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(mouthX, side * hw * 0.05);
+      ctx.quadraticCurveTo(
+        mouthX + this.size * 0.2, side * hw * 0.15,
+        mouthX + this.size * 0.1, side * hw * 0.3
+      );
+      ctx.stroke();
+    }
+  }
+}
+
+// ============================================================
+//  RippleSystem — 涟漪粒子管理
+// ============================================================
+class RippleSystem {
+  constructor() {
+    this.particles = [];
+  }
+
+  emit(x, y) {
+    const count = 2 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 20,
+        y: y + (Math.random() - 0.5) * 20,
+        radius: 2 + Math.random() * 4,
+        maxRadius: 30 + Math.random() * 50,
+        opacity: 0.5 + Math.random() * 0.3,
+        speed: 0.8 + Math.random() * 1.8,
+        lineWidth: 0.8 + Math.random() * 1.5,
+      });
+    }
+    // Cap particles
+    while (this.particles.length > 200) {
+      this.particles.shift();
+    }
+  }
+
+  update() {
+    this.particles = this.particles.filter(p => {
+      p.radius += p.speed;
+      p.opacity *= 0.97;
+      return p.radius < p.maxRadius && p.opacity > 0.015;
+    });
+  }
+
+  draw(ctx) {
+    for (const p of this.particles) {
+      const alpha = p.opacity * (1 - p.radius / p.maxRadius);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255,255,255,${alpha.toFixed(3)})`;
+      ctx.lineWidth = p.lineWidth;
+      ctx.stroke();
+
+      // Inner ring for depth
+      if (p.radius > 8) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius * 0.7, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(200,220,255,${(alpha * 0.5).toFixed(3)})`;
+        ctx.lineWidth = p.lineWidth * 0.5;
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+// ============================================================
+//  Pond — 主控制器
+// ============================================================
+class Pond {
+  constructor() {
+    this.canvas = document.getElementById('pond-canvas');
+    this.ctx = this.canvas.getContext('2d');
+    this.video = document.getElementById('input-video');
+    this.pipVideo = document.getElementById('cam-pip');
+    this.loadingEl = document.getElementById('loading');
+    this.hintEl = document.getElementById('hint');
+    this.handPos = null;
+    this.handsReady = false;
+    this.frameLoopId = null;
+    this.fishes = [];
+    this.ripples = new RippleSystem();
+    this.time = 0;
+
+    this.resize();
+    window.addEventListener('resize', () => this.resize());
+
+    this.initFishes();
+    this.initCamera();
+    this.loop();
+  }
+
+  resize() {
+    this.canvas.width = window.innerWidth;
+    this.canvas.height = window.innerHeight;
+  }
+
+  initFishes() {
+    const types = ['kohaku', 'sanke', 'showa', 'ogon', 'asagi'];
+    for (let i = 0; i < types.length; i++) {
+      const x = 150 + Math.random() * (this.canvas.width - 300);
+      const y = 150 + Math.random() * (this.canvas.height - 300);
+      this.fishes.push(new KoiFish(types[i], x, y));
+    }
+  }
+
+  async initCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480, facingMode: 'user' }
+      });
+      this.video.srcObject = stream;
+      this.pipVideo.srcObject = stream;
+
+      await new Promise((resolve) => {
+        this.video.onloadedmetadata = () => this.video.play().then(resolve);
+      });
+      document.getElementById('cam-pip').style.display = 'block';
+
+      this.loadingEl.innerHTML = '<div class="spinner"></div>正在加载手部识别模型...';
+      await this.initHands();
+    } catch (e) {
+      console.warn('Camera or model error:', e);
+      this.loadingEl.innerHTML =
+        '<div style="font-size:16px">初始化失败</div>' +
+        '<div style="font-size:13px;color:#aaa;margin-top:8px">' + e.message + '</div>' +
+        '<div style="font-size:13px;color:#aaa;margin-top:4px">小鱼仍会游动</div>';
+      this.handsReady = true;
+    }
+  }
+
+  async initHands() {
+    const { HandLandmarker, FilesetResolver } = await import(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/+esm'
+    );
+
+    const vision = await FilesetResolver.forVisionTasks(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm'
+    );
+
+    const modelPath =
+      'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task';
+
+    // Try GPU first, fall back to CPU
+    let delegate = 'GPU';
+    try {
+      this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelPath, delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numHands: 2,
+        minHandDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.5
+      });
+    } catch (gpuErr) {
+      console.warn('GPU delegate failed, falling back to CPU:', gpuErr.message);
+      delegate = 'CPU';
+      this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelPath, delegate: 'CPU' },
+        runningMode: 'VIDEO',
+        numHands: 2,
+        minHandDetectionConfidence: 0.6,
+        minTrackingConfidence: 0.5
+      });
+    }
+
+    this.handsReady = true;
+    this.loadingEl.classList.add('hidden');
+    setTimeout(() => this.hintEl.classList.add('fading'), 6000);
+
+    const processFrame = () => {
+      if (this.video.readyState >= 2 && this.handLandmarker) {
+        try {
+          const startMs = performance.now();
+          const results = this.handLandmarker.detectForVideo(this.video, startMs);
+          if (results.landmarks && results.landmarks.length > 0) {
+            const lm = results.landmarks[0];
+            const tip = lm[8];
+            this.handPos = {
+              x: (1 - tip.x) * this.canvas.width,
+              y: tip.y * this.canvas.height
+            };
+            this.ripples.emit(this.handPos.x, this.handPos.y);
+          } else {
+            this.handPos = null;
+          }
+        } catch (e) { /* skip frame errors */ }
+      }
+      this.frameLoopId = requestAnimationFrame(processFrame);
+    };
+    processFrame();
+  }
+
+  loop() {
+    this.time++;
+    this.update();
+    this.draw();
+    requestAnimationFrame(() => this.loop());
+  }
+
+  update() {
+    this.ripples.update();
+    for (const fish of this.fishes) {
+      fish.update(this.handPos);
+    }
+  }
+
+  draw() {
+    const ctx = this.ctx;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+
+    // ---- Background: water gradient ----
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
+    bgGrad.addColorStop(0, '#0a2a3a');
+    bgGrad.addColorStop(0.4, '#0d3d4f');
+    bgGrad.addColorStop(0.7, '#0f4555');
+    bgGrad.addColorStop(1, '#0a3040');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // ---- Caustic light patterns ----
+    ctx.globalAlpha = 0.03;
+    for (let i = 0; i < 6; i++) {
+      const cx = (Math.sin(this.time * 0.003 + i * 1.7) * 0.5 + 0.5) * w;
+      const cy = (Math.cos(this.time * 0.004 + i * 2.1) * 0.5 + 0.5) * h;
+      const cr = 80 + Math.sin(this.time * 0.005 + i) * 30;
+      const cGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, cr);
+      cGrad.addColorStop(0, '#aaddff');
+      cGrad.addColorStop(1, 'transparent');
+      ctx.fillStyle = cGrad;
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.globalAlpha = 1;
+
+    // ---- Floor pebbles ----
+    ctx.globalAlpha = 0.15;
+    for (let i = 0; i < 20; i++) {
+      const px = (i * 137 + 50) % w;
+      const py = h - ((i * 73 + 30) % 120) - 20;
+      ctx.beginPath();
+      ctx.ellipse(px, py, 15 + (i % 20), 6 + (i % 8), i * 0.3, 0, Math.PI * 2);
+      ctx.fillStyle = i % 3 === 0 ? '#3a4a40' : '#4a5a50';
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // ---- Fish shadows ----
+    for (const fish of this.fishes) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(fish.x, fish.y + 6, fish.size * 1.2, fish.size * 0.4, fish.angle, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0,0,0,0.18)';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // ---- Fish ----
+    // Sort by y for pseudo depth (fish lower on screen drawn on top)
+    const sorted = [...this.fishes].sort((a, b) => a.y - b.y);
+    for (const fish of sorted) {
+      fish.draw(ctx);
+    }
+
+    // ---- Ripples ----
+    this.ripples.draw(ctx);
+
+    // ---- Hand cursor glow ----
+    if (this.handPos) {
+      const hx = this.handPos.x;
+      const hy = this.handPos.y;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 10, 0, Math.PI * 2);
+      const glowGrad = ctx.createRadialGradient(hx, hy, 0, hx, hy, 10);
+      glowGrad.addColorStop(0, 'rgba(255,255,255,0.5)');
+      glowGrad.addColorStop(0.5, 'rgba(255,255,255,0.15)');
+      glowGrad.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = glowGrad;
+      ctx.fill();
+    }
+
+    // ---- Camera PiP (drawn on canvas for convenience) ----
+    if (this.pipVideo.srcObject) {
+      const pipW = 180;
+      const pipH = 135;
+      const pipX = w - pipW - 16;
+      const pipY = h - pipH - 16;
+
+      // Shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
+      ctx.beginPath();
+      ctx.roundRect(pipX - 2, pipY - 2, pipW + 4, pipH + 4, 12);
+      ctx.fill();
+
+      // Video frame (mirrored)
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(pipX, pipY, pipW, pipH, 10);
+      ctx.clip();
+      ctx.scale(-1, 1);
+      ctx.drawImage(this.pipVideo, -pipX - pipW, pipY, pipW, pipH);
+      ctx.restore();
+
+      // Border
+      ctx.beginPath();
+      ctx.roundRect(pipX, pipY, pipW, pipH, 10);
+      ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+}
+
+// ============================================================
+//  Entry
+// ============================================================
+window.addEventListener('DOMContentLoaded', () => {
+  new Pond();
+});
+
+// Polyfill roundRect for older browsers
+if (typeof CanvasRenderingContext2D !== 'undefined' && !CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    if (typeof r === 'number') r = { tl: r, tr: r, br: r, bl: r };
+    this.beginPath();
+    this.moveTo(x + r.tl, y);
+    this.lineTo(x + w - r.tr, y);
+    this.quadraticCurveTo(x + w, y, x + w, y + r.tr);
+    this.lineTo(x + w, y + h - r.br);
+    this.quadraticCurveTo(x + w, y + h, x + w - r.br, y + h);
+    this.lineTo(x + r.bl, y + h);
+    this.quadraticCurveTo(x, y + h, x, y + h - r.bl);
+    this.lineTo(x, y + r.tl);
+    this.quadraticCurveTo(x, y, x + r.tl, y);
+    this.closePath();
+  };
+}
+</script>
+</body>
+</html>
